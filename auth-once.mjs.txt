@@ -1,0 +1,75 @@
+// One-time YouTube sign-in. Prints a refresh token for GitHub Actions secrets.
+// The OAuth client must allow redirect URI http://127.0.0.1:53682
+import http from "node:http";
+
+const id = process.env.YOUTUBE_CLIENT_ID;
+const secret = process.env.YOUTUBE_CLIENT_SECRET;
+if (!id || !secret) {
+  console.error("Set YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET, then run this again.");
+  process.exit(1);
+}
+
+const port = 53682;
+const redirect = `http://127.0.0.1:${port}`;
+const auth = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+auth.searchParams.set("client_id", id);
+auth.searchParams.set("redirect_uri", redirect);
+auth.searchParams.set("response_type", "code");
+auth.searchParams.set("scope", "https://www.googleapis.com/auth/youtube.upload");
+auth.searchParams.set("access_type", "offline");
+auth.searchParams.set("prompt", "consent");
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url || "/", redirect);
+    if (url.pathname !== "/") {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    const oauthError = url.searchParams.get("error");
+    const code = url.searchParams.get("code");
+    if (oauthError || !code) {
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end(oauthError || "Google did not return a code.");
+      console.error(oauthError || "missing code");
+      return;
+    }
+
+    const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        code,
+        client_id: id,
+        client_secret: secret,
+        redirect_uri: redirect,
+        grant_type: "authorization_code",
+      }),
+    });
+    const json = await tokenRes.json();
+    if (!tokenRes.ok || !json.refresh_token) {
+      console.error(json);
+      res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Token exchange failed. The terminal has the response. If there is no refresh_token, rerun and accept consent again.");
+      return;
+    }
+
+    console.log("\nAdd this repository secret on GitHub:\n");
+    console.log(`YOUTUBE_REFRESH_TOKEN=${json.refresh_token}\n`);
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end("<p>Refresh token printed in the terminal. You can close this tab. Do not commit the token.</p>");
+    server.close();
+    setTimeout(() => process.exit(0), 250);
+  } catch (error) {
+    console.error(error);
+    res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Sign-in failed.");
+  }
+});
+
+server.listen(port, "127.0.0.1", () => {
+  console.log("Open this URL and allow YouTube upload access:\n");
+  console.log(auth.toString());
+  console.log(`\nWaiting on ${redirect}`);
+});

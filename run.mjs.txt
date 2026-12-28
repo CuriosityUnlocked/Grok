@@ -1,0 +1,321 @@
+// Shortline publisher. Runs on GitHub Actions (or any machine with ffmpeg).
+// Reads channel.json + queue.json, renders a 1080x1920 mp4, uploads the first
+// queued short when YouTube secrets exist, then marks that item published.
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const exec = promisify(execFile);
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
+
+const VOICES = {
+  dry: "en-US-AndrewNeural",
+  warm: "en-US-JennyNeural",
+  punchy: "en-US-GuyNeural",
+};
+
+function ffText(text) {
+  return String(text)
+    .replace(/\\/g, "\\\\")
+    .replace(/:/g, "\\:")
+    .replace(/'/g, "\u2019")
+    .replace(/%/g, "\\%")
+    .replace(/,/g, "\\,")
+    .replace(/;/g, " ")
+    .replace(/\[/g, "\\[")
+    .replace(/\]/g, "\\]")
+    .replace(/\n/g, " ")
+    .trim()
+    .slice(0, 90);
+}
+
+function fontSize(text) {
+  const n = text.length;
+  if (n > 36) return 42;
+  if (n > 28) return 50;
+  if (n > 20) return 58;
+  return 68;
+}
+
+async function hasBin(cmd) {
+  try {
+    await exec("which", [cmd]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readJson(name) {
+  const file = path.join(root, name);
+  return JSON.parse(await fs.readFile(file, "utf8"));
+}
+
+function spokenScript(item) {
+  return item.beats
+    .map((beat) => String(beat.say || "").replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .join(" ");
+}
+
+async function synthesize(text, voice, dir) {
+  if (await hasBin("edge-tts")) {
+    const dest = path.join(dir, "voice.mp3");
+    await exec("edge-tts", ["--voice", voice, "--text", text, "--write-media", dest], {
+      timeout: 120000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    console.log(`shortline: voice edge-tts ${voice}`);
+    return dest;
+  }
+  const dest = path.join(dir, "voice.m4a");
+  console.log("shortline: edge-tts missing, rendering a silent bed");
+  await exec(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "anullsrc=channel_layout=stereo:sample_rate=44100",
+      "-t",
+      "24",
+      "-c:a",
+      "aac",
+      dest,
+    ],
+    { timeout: 60000, maxBuffer: 8 * 1024 * 1024 },
+  );
+  return dest;
+}
+
+async function durationSeconds(file) {
+  const { stdout } = await exec(
+    "ffprobe",
+    ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file],
+    { timeout: 30000 },
+  );
+  const n = Number(String(stdout).trim());
+  if (!Number.isFinite(n) || n <= 0) return 24;
+  return n;
+}
+
+function videoFilter(item, dur) {
+  const beats = item.beats;
+  const slice = dur / beats.length;
+  const parts = [];
+  beats.forEach((beat, i) => {
+    const t0 = (i * slice).toFixed(3);
+    const t1 = ((i + 1) * slice).toFixed(3);
+    const enable = `between(t\\,${t0}\\,${t1})`;
+    const kicker = ffText(beat.kicker || "");
+    const line = ffText(beat.line || "");
+    if (kicker) {
+      parts.push(
+        `drawtext=fontfile=${FONT}:text='${kicker}':fontsize=34:fontcolor=0xE0B15A:x=(w-text_w)/2:y=h*0.34:enable='${enable}'`,
+      );
+    }
+    parts.push(
+      `drawtext=fontfile=${FONT}:text='${line}':fontsize=${fontSize(line)}:fontcolor=0xF7F3EC:x=(w-text_w)/2:y=(h-text_h)/2:enable='${enable}'`,
+    );
+  });
+  const handle = ffText(item.handle || "");
+  if (handle) {
+    parts.push(
+      `drawtext=fontfile=${FONT}:text='${handle}':fontsize=32:fontcolor=0xB7AEA3:x=(w-text_w)/2:y=h*0.86`,
+    );
+  }
+  return parts.join(",");
+}
+
+async function upload({ accessSetup, videoPath, item, privacy }) {
+  const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: accessSetup.id,
+      client_secret: accessSetup.secret,
+      refresh_token: accessSetup.refresh,
+      grant_type: "refresh_token",
+    }),
+  });
+  const tokenText = await tokenRes.text();
+  if (!tokenRes.ok) throw new Error(`token exchange failed ${tokenRes.status} ${tokenText}`);
+  const tokenJson = JSON.parse(tokenText);
+  const access = tokenJson.access_token;
+  if (!access) throw new Error("token response had no access_token");
+
+  const tags = Array.from(new Set([...(item.tags || []), "Shorts"])).slice(0, 12);
+  const spoken = spokenScript(item);
+  const description = [item.caption, spoken, "", "#Shorts", "Synthetic voice. Kinetic type, not filmed footage."]
+    .filter((part) => part && String(part).trim())
+    .join("\n")
+    .slice(0, 4900);
+
+  const init = await fetch(
+    "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${access}`,
+        "Content-Type": "application/json; charset=UTF-8",
+        "X-Upload-Content-Type": "video/mp4",
+      },
+      body: JSON.stringify({
+        snippet: {
+          title: String(item.title).slice(0, 100),
+          description,
+          tags,
+          categoryId: "27",
+          defaultLanguage: "en",
+        },
+        status: {
+          privacyStatus: privacy,
+          selfDeclaredMadeForKids: false,
+          containsSyntheticMedia: true,
+        },
+      }),
+    },
+  );
+  if (!init.ok) throw new Error(`upload init failed ${init.status} ${await init.text()}`);
+  const location = init.headers.get("location");
+  if (!location) throw new Error("upload init returned no Location header");
+
+  const bytes = await fs.readFile(videoPath);
+  const put = await fetch(location, {
+    method: "PUT",
+    headers: {
+      Authorization: `Bearer ${access}`,
+      "Content-Type": "video/mp4",
+    },
+    body: bytes,
+  });
+  const putText = await put.text();
+  if (!put.ok) throw new Error(`upload failed ${put.status} ${putText}`);
+  const video = JSON.parse(putText);
+  if (!video.id) throw new Error("upload response missing video id");
+  return video.id;
+}
+
+async function main() {
+  if (!(await hasBin("ffmpeg")) || !(await hasBin("ffprobe"))) {
+    console.error("shortline: ffmpeg and ffprobe are required");
+    process.exit(1);
+  }
+
+  const channel = await readJson("channel.json");
+  const queue = await readJson("queue.json");
+  if (!queue.items || !Array.isArray(queue.items)) {
+    console.error("shortline: queue.json needs an items array");
+    process.exit(1);
+  }
+
+  const index = queue.items.findIndex((item) => item.status === "queued");
+  if (index === -1) {
+    console.log("shortline: queue empty, nothing to publish");
+    return;
+  }
+
+  const item = queue.items[index];
+  if (!item.title || !item.beats?.length || item.beats.some((beat) => !beat.line || !beat.say)) {
+    console.error(`shortline: refusing unfinished short ${item.id || index}`);
+    process.exit(1);
+  }
+
+  const outDir = path.join(root, "out");
+  await fs.mkdir(outDir, { recursive: true });
+
+  const voiceName = VOICES[channel.voice] || VOICES.dry;
+  const voicePath = await synthesize(spokenScript(item), voiceName, outDir);
+  const dur = Math.min(58, Math.max(8, await durationSeconds(voicePath)));
+  const videoPath = path.join(outDir, "short.mp4");
+  const renderItem = { ...item, handle: channel.handle || "" };
+
+  await exec(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      `color=c=0x161310:s=1080x1920:d=${dur.toFixed(2)}`,
+      "-i",
+      voicePath,
+      "-vf",
+      videoFilter(renderItem, dur),
+      "-map",
+      "0:v:0",
+      "-map",
+      "1:a:0",
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      "-r",
+      "30",
+      "-c:a",
+      "aac",
+      "-b:a",
+      "160k",
+      "-shortest",
+      "-movflags",
+      "+faststart",
+      videoPath,
+    ],
+    { timeout: 180000, maxBuffer: 8 * 1024 * 1024 },
+  );
+  console.log(`shortline: rendered ${videoPath} (${dur.toFixed(1)}s)`);
+
+  const id = process.env.YOUTUBE_CLIENT_ID;
+  const secret = process.env.YOUTUBE_CLIENT_SECRET;
+  const refresh = process.env.YOUTUBE_REFRESH_TOKEN;
+  const privacy = channel.privacy === "public" ? "public" : "unlisted";
+  let youtubeId = null;
+
+  if (id && secret && refresh) {
+    youtubeId = await upload({
+      accessSetup: { id, secret, refresh },
+      videoPath,
+      item,
+      privacy,
+    });
+    item.status = "published";
+    item.youtubeId = youtubeId;
+    item.ranAt = new Date().toISOString();
+    queue.items[index] = item;
+    await fs.writeFile(path.join(root, "queue.json"), `${JSON.stringify(queue, null, 2)}\n`);
+    console.log(`shortline: uploaded https://www.youtube.com/shorts/${youtubeId} (${privacy})`);
+  } else {
+    console.log("shortline: YouTube secrets missing. Left the queue unchanged so the next run retries this short.");
+  }
+
+  await fs.writeFile(
+    path.join(outDir, "last-run.json"),
+    `${JSON.stringify(
+      {
+        id: item.id,
+        title: item.title,
+        at: new Date().toISOString(),
+        status: item.status,
+        youtubeId,
+        privacy,
+      },
+      null,
+      2,
+    )}\n`,
+  );
+}
+
+main().catch((error) => {
+  console.error(error instanceof Error ? error.message : error);
+  process.exit(1);
+});
